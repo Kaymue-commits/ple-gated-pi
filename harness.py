@@ -191,13 +191,27 @@ def configure(
   """
   model = os.environ["MODEL_NAME"]
   name, config = provider()
+  window = UNKNOWN_MODEL["contextWindow"]
+  try:
+    window = int(os.environ.get("PLE_CONTEXT_WINDOW") or window)
+  except ValueError:
+    pass
   models = agent_dir / "models.json"
   # `pi --list-models` reads the provider here
   models.write_text(json.dumps({"providers": {name: config}}))
   if not in_catalog(name, model, env):
-    config["models"] = [{"id": model, "name": model, **UNKNOWN_MODEL}]
+    config["models"] = [{"id": model, "name": model, **UNKNOWN_MODEL, "contextWindow": window}]
     models.write_text(json.dumps({"providers": {name: config}}))
+  # Context management: Pi compacts (summarizes older turns) once the
+  # conversation passes contextWindow - reserveTokens. Pi assumes 128000
+  # tokens for a model it does not know; PLE_CONTEXT_WINDOW overrides that.
+  # Trigger at about 70% of the window, keep about the latest 15%.
   settings = {
+      "compaction": {
+          "enabled": True,
+          "reserveTokens": int(window * 0.30),
+          "keepRecentTokens": int(window * 0.15),
+      },
       "defaultProjectTrust": "never",
       "quietStartup": True,
       "cacheWarming": "off",
@@ -337,10 +351,39 @@ def select_deliverables(found: list[str]) -> list[str]:
 STATE = {"baseline": None, "exit": None}
 
 
-def manifest_for(candidates: list[str]) -> dict[str, Any]:
+MEMBER_LINE = re.compile(
+    r"^\s*(?:[-*]|\d+[.)])\s+`([^`/\\]+\.(?:csv|json|md|txt|xlsx|docx|pdf|dxf|ifc|py))`",
+    re.M,
+)
+
+
+def zip_members_from_instruction(instruction: str) -> list[str]:
+  """File names the instruction lists (numbered or bulleted, in backticks)
+  when it says the deliverable zip contains them. Only used when the
+  instruction talks about what the zip contains."""
+  if not re.search(r"\b(?:contain\w*|include\w*|inside)\b", instruction, re.I):
+    return []
+  out: list[str] = []
+  for m in MEMBER_LINE.finditer(instruction):
+    if m.group(1) not in out and not m.group(1).lower().endswith(".zip"):
+      out.append(m.group(1))
+  # Names with a placeholder segment (e.g. CT_SCHEDULE_P.dxf, where P
+  # stands for the plant code) are patterns, not literal member names.
+  if any(re.search(r"(^|_)[A-Z](_|\.)", n) for n in out):
+    return []
+  return out
+
+
+def manifest_for(
+    candidates: list[str], instruction: str = ""
+) -> dict[str, Any]:
   dels = []
+  members = zip_members_from_instruction(instruction) if instruction else []
   for c in candidates:
     d: dict[str, Any] = {"path": c, "required": True}
+    if members and c.rstrip("/").split("/")[-1].lower().endswith(".zip"):
+      d["members"] = members
+      d["members_at_root"] = True
     if c.rstrip("/").split("/")[-1].lower() == "solution.py":
       pass  # running agent code could have side effects
     dels.append(d)
@@ -363,7 +406,7 @@ async def run_gate(
     await session.exec(f"mkdir -p {PREFINISH}", timeout_sec=60)
     for fn in ("run_all.py", "checkpoint.py"):
       await session.write_file(f"{PREFINISH}/{fn}", (HERE / "prefinish" / fn).read_text())
-    await session.write_file(f"{PREFINISH}/deliverables.json", json.dumps(manifest_for(candidates)))
+    await session.write_file(f"{PREFINISH}/deliverables.json", json.dumps(manifest_for(candidates, session.instruction)))
     cmd = (
         f"cd {PREFINISH} && python3 run_all.py --manifest deliverables.json"
         " --constraints constraints.json --mcp-log mcp_log.json"
@@ -591,7 +634,7 @@ async def solve(session: taskbridge.Session) -> str:
         if candidates:
           await session.exec(f"mkdir -p {PREFINISH}", timeout_sec=60)
           await session.write_file(f"{PREFINISH}/run_all.py", (HERE / "prefinish" / "run_all.py").read_text())
-          await session.write_file(f"{PREFINISH}/deliverables.json", json.dumps(manifest_for(candidates)))
+          await session.write_file(f"{PREFINISH}/deliverables.json", json.dumps(manifest_for(candidates, session.instruction)))
           await session.exec(f"cd {PREFINISH} && python3 run_all.py --manifest deliverables.json --snapshot initial.json", timeout_sec=300)
       except Exception as e:
         await session.log(f"harness: initial snapshot failed {e!r}")
