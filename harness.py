@@ -36,6 +36,8 @@ import asyncio
 import json
 import os
 import pathlib
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -51,6 +53,17 @@ THINKING = "max"
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
+# Time kept back from the first pass for the deliverable gate and repair
+# rounds. The first pass is stopped this long before the deadline (at most
+# REVIEW_MAX_FRACTION of the whole budget), so a run that is still working
+# when time runs short still gets checked and repaired.
+REVIEW_RESERVE_SEC = 2700
+REVIEW_MAX_FRACTION = 0.25
+MAX_REPAIR_ROUNDS = 2
+# A repair round is only started if at least this much time is left.
+MIN_REPAIR_SEC = 240
+CHECKPOINT = "/tmp/ple_checkpoint.md"
+GATE_SCRIPT = "/tmp/ple_gate.py"
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -69,6 +82,26 @@ NOTE = (
     " deliverable exactly where and in the format the instruction asks, and"
     " check what you wrote. When you are done, reply with a short summary of"
     " what you delivered and where."
+    "\n\nWorking rules:\n"
+    "1. Deliver early: write a first complete version of every required"
+    " deliverable well before the end, then improve it in place. A missing"
+    " deliverable scores zero.\n"
+    "2. Keep a checkpoint file at " + CHECKPOINT + " in the task container:"
+    " the requirements and deliverable paths, key values with units, decisions"
+    " and their sources, what is done and what is still open. Update it after"
+    " each major step, and read it again if you lose track.\n"
+    "3. Hard constraints first: list every required file, format, code clause,"
+    " clearance, clash and unit rule from the instruction and task files, then"
+    " write a small script that re-opens your deliverables and checks each one"
+    " independently. Fix every failure and re-run the script after the fix."
+    " Keep units consistent (mm vs m, in vs mm, kip vs kN).\n"
+    "4. Project apps (mail, document store, wiki, case tracking such as"
+    " OpenProject or Nextcloud): use the MCP tools provided to you; they are"
+    " already authenticated. Do not try to log in to the apps' own web or REST"
+    " APIs with curl. If a task asks you to file, log or close something in an"
+    " app, do it through those tools and confirm it.\n"
+    "5. Do not end your turn while a deliverable is missing or a check fails."
+    " Only reply with the final summary when everything is written and checked."
 )
 
 
@@ -223,12 +256,161 @@ class Run:
       await self.on_event(event)
 
 
-async def solve(session: taskbridge.Session) -> str:
-  """Runs Pi on a single task and returns the final response.
+FILE_RE = re.compile(
+    r"(?:/|\b)[\w\-./]*[\w\-]\.(?:zip|docx|xlsx|pptx|pdf|py|ifc|json|dxf|csv|md)\b"
+)
+DELIVER_WORDS = re.compile(
+    r"deliver|submit|submission|write|save|output|return|produce|named|file[d]?\b"
+    r"|package|create|export|store",
+    re.I,
+)
 
-  Creates an isolated temporary agent home, configures tools and MCP servers to
-  communicate through `taskbridge.Relay`, and feeds the task instruction on
-  standard input.
+
+def deliverable_candidates(instruction: str) -> list[str]:
+  """Guesses deliverable paths/names from the task instruction.
+
+  Looks at sentences that talk about delivering, writing, saving or submitting
+  and collects file names with typical deliverable extensions. Input files
+  named elsewhere are ignored unless they sit under an output/submission dir.
+  """
+  found: list[str] = []
+  for sentence in re.split(r"(?<=[.!?])\s+|\n", instruction):
+    if not DELIVER_WORDS.search(sentence):
+      continue
+    for m in FILE_RE.finditer(sentence):
+      tok = m.group(0)
+      if tok not in found:
+        found.append(tok)
+  # Always watch the common package names if the instruction mentions them.
+  for common in ("submission.zip", "solution.py", "model.ifc"):
+    if common in instruction and common not in found:
+      found.append(common)
+  return select_deliverables(found)
+
+
+def select_deliverables(found: list[str]) -> list[str]:
+  """Keeps only the files that are plausibly the graded deliverable.
+
+  Package tasks name submission.zip (its members are inside the zip), the MEP
+  routing tasks name solution.py, and site/model tasks name model.ifc. Other
+  names in those instructions are inputs, templates or files the script
+  writes. Otherwise the named documents (docx/xlsx/pdf) are kept, minus
+  templates and superseded versions.
+  """
+  base = lambda t: t.rstrip("/").split("/")[-1].lower()
+  for primary in ("submission.zip", "solution.py", "model.ifc"):
+    hits = [t for t in found if base(t) == primary]
+    if hits:
+      hits.sort(key=lambda t: (not t.startswith("/"), -len(t)))
+      return [hits[0]]
+  out: list[str] = []
+  for t in found:
+    b = base(t)
+    if b.endswith((".docx", ".xlsx", ".pdf", ".pptx")) and not re.search(
+        r"template|_v\d|checklist|export|request|report\.xlsx", b
+    ):
+      if b not in [base(o) for o in out]:
+        out.append(t)
+  return out[:5]
+
+
+async def run_gate(
+    session: taskbridge.Session, candidates: list[str]
+) -> dict[str, Any]:
+  """Runs gate.py in the task container and returns its JSON report."""
+  script = (HERE / "gate.py").read_text()
+  await session.write_file(GATE_SCRIPT, script)
+  arg = shlex.quote(json.dumps(candidates))
+  res = await session.exec(f"python3 {GATE_SCRIPT} {arg}", timeout_sec=300)
+  out = res.get("output") or ""
+  for line in reversed(out.strip().splitlines()):
+    try:
+      return json.loads(line)
+    except ValueError:
+      continue
+  return {"checked": [], "problems": [], "gate_error": out[-500:]}
+
+
+def looks_unfinished(message: str) -> bool:
+  m = (message or "").strip()
+  return (not m) or m == "[tool call]" or m.startswith("(pi stopped")
+
+
+def review_prompt(
+    instruction: str,
+    report: dict[str, Any],
+    candidates: list[str],
+    unfinished: bool,
+    rnd: int,
+) -> str:
+  lines = [
+      f"Review round {rnd}. The first working session has ended."
+      " You are now the reviewer and fixer for the same task.",
+      "",
+      "The task instruction was:",
+      "-----",
+      instruction,
+      "-----",
+      f"Read {CHECKPOINT} if it exists.",
+  ]
+  if unfinished:
+    lines.append(
+        "The previous session stopped without a final summary, so it may have"
+        " been cut off in the middle of the work."
+    )
+  lines.append("Deliverable check (existence and file format only):")
+  lines.append(json.dumps(report, indent=1)[:6000])
+  if candidates:
+    lines.append("Deliverables expected from the instruction: " + ", ".join(candidates))
+  lines += [
+      "",
+      "Do this now:",
+      "1. Make sure every required deliverable exists at the exact path and in"
+      " the exact format the instruction asks for, and opens correctly."
+      " Create anything missing.",
+      "2. Re-read the requirements and check every hard constraint (required"
+      " files and members, schema, units, code clauses, clearances, clashes,"
+      " totals) with a script that re-opens the deliverables. Fix failures."
+      "3. If the task asks for actions in project apps (filing a document,"
+      " logging or closing a case), do them with the MCP tools and confirm."
+      "4. Re-run your checks after the last change, then reply with a short"
+      " summary of what is delivered and where.",
+  ]
+  return "\n".join(lines)
+
+
+async def run_pi(
+    session: taskbridge.Session,
+    argv: list[str],
+    env: dict[str, str],
+    work: str,
+    prompt: bytes,
+    run: "Run",
+    stop_before_sec: float,
+) -> Any:
+  return await taskbridge.run_process(
+      argv,
+      session,
+      env=env,
+      cwd=work,
+      on_line=run.on_line,
+      stdin=prompt,
+      stop_before_sec=stop_before_sec,
+      log_prefix="pi: ",
+  )
+
+
+async def solve(session: taskbridge.Session) -> str:
+  """Runs Pi on a single task, then gates and repairs the deliverables.
+
+  1. First pass: Pi works on the task, but is stopped early enough to keep
+     REVIEW_RESERVE_SEC (at most REVIEW_MAX_FRACTION of the budget) for review.
+  2. Deliverable gate: gate.py checks in the task container that the
+     deliverables named in the instruction exist, are non-empty and open.
+  3. Repair rounds: if the gate finds problems, or the first pass ended
+     without a final summary, Pi is resumed in the same session (full
+     context kept) with a review prompt, up to MAX_REPAIR_ROUNDS times, and
+     the gate runs again after each round.
 
   Args:
     session: Active task session.
@@ -239,6 +421,23 @@ async def solve(session: taskbridge.Session) -> str:
   Raises:
     RuntimeError: If Pi exits before the model produces any assistant reply.
   """
+  budget = session.limits.get("agent_timeout_sec")
+  reserve = REVIEW_RESERVE_SEC
+  if isinstance(budget, (int, float)) and budget > 0:
+    reserve = min(reserve, budget * REVIEW_MAX_FRACTION)
+  candidates = deliverable_candidates(session.instruction)
+  mcp_names = [str(s.get("name")) for s in session.mcp_servers if s.get("name")]
+  note = NOTE.format(workdir=session.workdir)
+  if mcp_names:
+    note += (
+        "\n\nMCP servers available for this task (already authenticated): "
+        + ", ".join(mcp_names)
+        + ". Use their tools for anything stored in those apps."
+    )
+  await session.log(
+      f"harness: deliverable candidates {candidates}; mcp {mcp_names};"
+      f" review reserve {reserve:.0f}s"
+  )
   with tempfile.TemporaryDirectory(
       prefix="pi-",
       dir=os.environ.get("HOME") or None,
@@ -250,6 +449,8 @@ async def solve(session: taskbridge.Session) -> str:
     )
     agent_dir.mkdir()
     work.mkdir()
+    sessions = pathlib.Path(scratch) / "sessions"
+    sessions.mkdir()
     async with taskbridge.Relay(session) as relay:
       env = relay.env()
       env.update(
@@ -263,12 +464,13 @@ async def solve(session: taskbridge.Session) -> str:
       name, model = await asyncio.to_thread(
           configure, agent_dir, relay, session, env
       )
-      argv = [
+      base = [
           PI,
           "--print",
           "--mode",
           "json",
-          "--no-session",
+          "--session-dir",
+          str(sessions),
           "-nc",
           "-ns",
           "-np",
@@ -282,22 +484,76 @@ async def solve(session: taskbridge.Session) -> str:
           "--thinking",
           THINKING,
           "--append-system-prompt",
-          NOTE.format(workdir=session.workdir),
+          note,
       ]
       run = Run(session, model)
-      done = await taskbridge.run_process(
-          argv,
+      done = await run_pi(
           session,
-          env=env,
-          cwd=str(work),
-          on_line=run.on_line,
-          stdin=session.instruction.encode(),
-          stop_before_sec=STOP_BEFORE_SEC,
-          log_prefix="pi: ",
+          base + ["--session-id", "ple-task"],
+          env,
+          str(work),
+          session.instruction.encode(),
+          run,
+          STOP_BEFORE_SEC + reserve,
       )
-  if not run.replies:
-    raise RuntimeError(
-        f"pi exited with {done.code} before the model answered:"
-        f" {done.stderr[-2000:]}"
-    )
-  return session.final_message or "(pi stopped without a final message)"
+      if not run.replies:
+        raise RuntimeError(
+            f"pi exited with {done.code} before the model answered:"
+            f" {done.stderr[-2000:]}"
+        )
+      first_message = session.final_message
+
+      # Deliverable gate and repair rounds, within the reserved time.
+      try:
+        report = await run_gate(session, candidates)
+      except Exception as e:  # never lose the first pass over a gate error
+        await session.log(f"harness: gate error {e!r}")
+        report = {"checked": [], "problems": []}
+      await session.log(f"harness: gate after first pass {json.dumps(report)[:1500]}")
+      unfinished = looks_unfinished(first_message)
+      for rnd in range(1, MAX_REPAIR_ROUNDS + 1):
+        problems = report.get("problems") or []
+        if not problems and not unfinished:
+          break
+        left = session.time_left()
+        if left is not None and left < STOP_BEFORE_SEC + MIN_REPAIR_SEC:
+          await session.log(f"harness: {left:.0f}s left, no repair round {rnd}")
+          break
+        if session.cancelled.is_set():
+          break
+        prompt = review_prompt(
+            session.instruction, report, candidates, unfinished, rnd
+        )
+        await session.log(
+            f"harness: repair round {rnd}: {len(problems)} problem(s),"
+            f" unfinished={unfinished}"
+        )
+        before = run.replies
+        try:
+          await run_pi(
+              session,
+              base + ["--session-id", "ple-task", "--continue"],
+              env,
+              str(work),
+              prompt.encode(),
+              run,
+              STOP_BEFORE_SEC,
+          )
+        except Exception as e:
+          await session.log(f"harness: repair round {rnd} failed: {e!r}")
+          break
+        unfinished = run.replies == before or looks_unfinished(
+            session.final_message
+        )
+        try:
+          report = await run_gate(session, candidates)
+        except Exception as e:
+          await session.log(f"harness: gate error {e!r}")
+          break
+        await session.log(
+            f"harness: gate after round {rnd} {json.dumps(report)[:1500]}"
+        )
+  final = session.final_message
+  if looks_unfinished(final) and not looks_unfinished(first_message):
+    final = first_message
+  return final or "(pi stopped without a final message)"
