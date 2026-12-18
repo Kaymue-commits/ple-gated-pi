@@ -64,6 +64,9 @@ MAX_REPAIR_ROUNDS = 2
 MIN_REPAIR_SEC = 240
 CHECKPOINT = "/tmp/ple_checkpoint.md"
 GATE_SCRIPT = "/tmp/ple_gate.py"
+PREFINISH = "/tmp/ple_prefinish"
+CONSTRAINTS = PREFINISH + "/constraints.json"
+MCP_LOG = PREFINISH + "/mcp_log.json"
 CATALOG_TIMEOUT_SEC = 30
 # Request features the Google Cloud route for Claude refuses. pi leaves them
 # out, and the Anthropic API works without them too.
@@ -94,6 +97,15 @@ NOTE = (
     " clearance, clash and unit rule from the instruction and task files, then"
     " write a small script that re-opens your deliverables and checks each one"
     " independently. Fix every failure and re-run the script after the fix."
+    " Also write the hard constraints you found to " + CONSTRAINTS + " as"
+    ' {{"constraints": [{{"id": "C001", "type": "numeric_upper_bound",'
+    ' "variable": "...", "value": <computed>, "value_unit": "mm",'
+    ' "limit": <from requirements>, "unit": "mm", "severity": "hard"}}]}}'
+    " (types: numeric_upper_bound, numeric_lower_bound, equality, unit_consistency"
+    " with expected_in_unit, material_match with value/expected, required_file"
+    " with path, required_zip_member with path/member). Only record limits that"
+    " the instruction or task files state. After any project-app action, record"
+    " it in " + MCP_LOG + ' as [{{"op": "...", "required": true, "confirmed": true}}].' 
     " Keep units consistent (mm vs m, in vs mm, kip vs kN).\n"
     "4. Project apps (mail, document store, wiki, case tracking such as"
     " OpenProject or Nextcloud): use the MCP tools provided to you; they are"
@@ -322,10 +334,77 @@ def select_deliverables(found: list[str]) -> list[str]:
   return out[:5]
 
 
+STATE = {"baseline": None, "exit": None}
+
+
+def manifest_for(candidates: list[str]) -> dict[str, Any]:
+  dels = []
+  for c in candidates:
+    d: dict[str, Any] = {"path": c, "required": True}
+    if c.rstrip("/").split("/")[-1].lower() == "solution.py":
+      pass  # running agent code could have side effects
+    dels.append(d)
+  return {"deliverables": dels}
+
+
 async def run_gate(
     session: taskbridge.Session, candidates: list[str]
 ) -> dict[str, Any]:
-  """Runs gate.py in the task container and returns its JSON report."""
+  """Runs prefinish/run_all.py in the task container (falls back to gate.py).
+
+  The report is mapped to the old gate shape: "problems" lists deterministic
+  failures (missing/invalid deliverables, hard constraint failures, unconfirmed
+  app actions). UNKNOWN is recorded in "unknowns" and never counts as a pass,
+  but it does not by itself start a repair round.
+  """
+  if not candidates:
+    return {"checked": [], "problems": [], "note": "no deliverable candidates parsed"}
+  try:
+    await session.exec(f"mkdir -p {PREFINISH}", timeout_sec=60)
+    for fn in ("run_all.py", "checkpoint.py"):
+      await session.write_file(f"{PREFINISH}/{fn}", (HERE / "prefinish" / fn).read_text())
+    await session.write_file(f"{PREFINISH}/deliverables.json", json.dumps(manifest_for(candidates)))
+    cmd = (
+        f"cd {PREFINISH} && python3 run_all.py --manifest deliverables.json"
+        " --constraints constraints.json --mcp-log mcp_log.json"
+        " --checkpoint /tmp/ple_checkpoint.md --report report.json"
+        " --initial initial.json"
+    )
+    if mcp_required_flag[0]:
+      cmd += " --require-mcp"
+    if STATE["baseline"]:
+      await session.write_file(f"{PREFINISH}/baseline.json", STATE["baseline"])
+      cmd += " --baseline baseline.json"
+    res = await session.exec(cmd + "; echo EXIT=$?", timeout_sec=900)
+    out = res.get("output") or ""
+    rep = None
+    txt = out.split("\nEXIT=")[0]
+    try:
+      rep = json.loads(txt[txt.index("{"):])
+    except Exception:
+      rep = None
+    if rep is None or rep.get("exit_code") == 4:
+      raise RuntimeError(f"run_all unusable: {out[-400:]}")
+    STATE["exit"] = rep.get("exit_code")
+    STATE["baseline"] = json.dumps(rep)
+    # checkpoint the verified state (atomic write in the container)
+    await session.exec(
+        f"cd {PREFINISH} && python3 -c \"import json,checkpoint;"
+        " r=json.load(open('report.json'));"
+        " checkpoint.save('checkpoint.json', 'verified' if r['exit_code']==0 else 'needs_repair',"
+        " r['deliverables'], extra={'exit_code': r['exit_code']})\"",
+        timeout_sec=120,
+    )
+    return {
+        "checked": rep.get("deliverables", []),
+        "problems": rep.get("failures", []),
+        "unknowns": rep.get("unknowns", []),
+        "checks": rep.get("checks", {}),
+        "exit_code": rep.get("exit_code"),
+        "changed_since_baseline": rep.get("changed_since_baseline", []),
+    }
+  except Exception as e:
+    await session.log(f"harness: prefinish failed, falling back to gate.py: {e!r}")
   script = (HERE / "gate.py").read_text()
   await session.write_file(GATE_SCRIPT, script)
   arg = shlex.quote(json.dumps(candidates))
@@ -337,6 +416,9 @@ async def run_gate(
     except ValueError:
       continue
   return {"checked": [], "problems": [], "gate_error": out[-500:]}
+
+
+mcp_required_flag = [False]
 
 
 def looks_unfinished(message: str) -> bool:
@@ -366,13 +448,20 @@ def review_prompt(
         "The previous session stopped without a final summary, so it may have"
         " been cut off in the middle of the work."
     )
-  lines.append("Deliverable check (existence and file format only):")
+  lines.append(
+      "Verifier report (exit codes: 0 all mandatory checks pass, 1 hard"
+      " constraint failure, 2 missing/invalid deliverable, 3 unresolved"
+      " UNKNOWN, 4 checker error; UNKNOWN is not a pass):"
+  )
   lines.append(json.dumps(report, indent=1)[:6000])
   if candidates:
     lines.append("Deliverables expected from the instruction: " + ", ".join(candidates))
   lines += [
       "",
       "Do this now:",
+      "0. Targeted repair only: fix exactly the items listed under problems"
+      " (failures). Keep every deliverable that already passed unchanged;"
+      " do not regenerate the whole package."
       "1. Make sure every required deliverable exists at the exact path and in"
       " the exact format the instruction asks for, and opens correctly."
       " Create anything missing.",
@@ -435,6 +524,8 @@ async def solve(session: taskbridge.Session) -> str:
     reserve = min(reserve, budget * REVIEW_MAX_FRACTION)
   candidates = deliverable_candidates(session.instruction)
   mcp_names = [str(s.get("name")) for s in session.mcp_servers if s.get("name")]
+  mcp_required_flag[0] = bool(mcp_names)
+  STATE["baseline"] = None
   note = NOTE.format(workdir=session.workdir)
   if mcp_names:
     note += (
@@ -494,6 +585,16 @@ async def solve(session: taskbridge.Session) -> str:
           "--append-system-prompt",
           note,
       ]
+      # Snapshot deliverables that already exist (starter/placeholder files)
+      # before the agent starts, so an untouched starter is not a pass.
+      try:
+        if candidates:
+          await session.exec(f"mkdir -p {PREFINISH}", timeout_sec=60)
+          await session.write_file(f"{PREFINISH}/run_all.py", (HERE / "prefinish" / "run_all.py").read_text())
+          await session.write_file(f"{PREFINISH}/deliverables.json", json.dumps(manifest_for(candidates)))
+          await session.exec(f"cd {PREFINISH} && python3 run_all.py --manifest deliverables.json --snapshot initial.json", timeout_sec=300)
+      except Exception as e:
+        await session.log(f"harness: initial snapshot failed {e!r}")
       run = Run(session, model)
       done = await run_pi(
           session,

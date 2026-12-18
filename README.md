@@ -42,3 +42,10 @@ From the competition kit (`google-research/ple`):
 uv run python -m kit check ../ple-gated-pi
 uv run python -m kit artifacts ../ple-gated-pi
 ```
+
+## Prefinish verification (2026-12-18)
+
+- `prefinish/run_all.py`: stdlib-only verifier run inside the task container. Checks the deliverable manifest (existence, non-empty, SHA256, real format parsing for zip/docx/xlsx/pdf/ifc/dxf/csv/json/py, zip members, re-extract and re-check zip contents), a hard-constraint registry (`/tmp/ple_prefinish/constraints.json`, PASS/FAIL/UNKNOWN; UNKNOWN never counts as PASS), MCP confirmation log, unchanged starter files and deliverables written to the wrong path. Exit codes: 0 all mandatory checks pass, 1 hard constraint failure, 2 missing/invalid deliverable, 3 unresolved UNKNOWN, 4 checker error.
+- `prefinish/checkpoint.py`: atomic JSON checkpoint of the verified state.
+- `prefinish/test_faults.py`: synthetic fault-injection suite F01-F10 plus a repair check, no model calls.
+- `harness.py`: the deliverable gate now runs `run_all.py` (falls back to `gate.py`), snapshots deliverables before the first pass, and repair prompts ask for targeted fixes only.
