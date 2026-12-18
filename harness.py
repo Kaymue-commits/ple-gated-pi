@@ -532,7 +532,7 @@ async def solve(session: taskbridge.Session) -> str:
         try:
           await run_pi(
               session,
-              base + ["--session-id", "ple-task", "--continue"],
+              base + ["--continue"],
               env,
               str(work),
               prompt.encode(),
