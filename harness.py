@@ -97,7 +97,8 @@ NOTE = (
     " Keep units consistent (mm vs m, in vs mm, kip vs kN).\n"
     "4. Project apps (mail, document store, wiki, case tracking such as"
     " OpenProject or Nextcloud): use the MCP tools provided to you; they are"
-    " already authenticated. Do not try to log in to the apps' own web or REST"
+    " already authenticated; they appear as tools named mcp__<server>__<tool>,"
+    " or can be called from codemode scripts. Do not try to log in to the apps' own web or REST"
     " APIs with curl. If a task asks you to file, log or close something in an"
     " app, do it through those tools and confirm it.\n"
     "5. Do not end your turn while a deliverable is missing or a check fails."
@@ -191,8 +192,15 @@ def configure(
       "retry": {"maxRetries": 6, "maxAgentDelayMs": 60000},
   }
   (agent_dir / "settings.json").write_text(json.dumps(settings))
+  # "direct" exposure declares the MCP tools to the model like built-in
+  # tools. With Pi's default ("codemode") exposure they are hidden behind
+  # codemode scripts, and the template runs never called any MCP tool.
   servers = {
-      s["name"]: {"url": relay.mcp_url(s["name"]), "timeout": 300}
+      s["name"]: {
+          "url": relay.mcp_url(s["name"]),
+          "timeout": 300,
+          "exposure": "direct",
+      }
       for s in session.mcp_servers
   }
   (agent_dir / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
