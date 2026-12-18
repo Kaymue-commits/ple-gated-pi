@@ -1,29 +1,44 @@
-# Submission template: Pi on Claude Opus 5.5
+# ple-gated-pi
 
-A working entry for the Physical-Engineering’s Last Exam harness competition: the [Pi](https://github.com/badlogic/pi-mono) coding agent calling `google-cloud/claude-opus-5-5`.
+Entry for the Kaggle competition "Google - Agent Harness on Physical-Engineering's Last Exam" (PLE).
 
-## Use it
+Based on the official submission template `physical-engineerings-last-exam/submission-template`
+(Pi 1.1.0 coding agent). License: Apache-2.0 (see `LICENSE`).
 
-1. Click **Use this template**. Public works. Make it private if you add a `.env` with API keys or want to keep your code to yourself, and install the [PLE-submission](https://github.com/apps/ple-submission) app on it.
-2. Clone it next to the competition repository and set `name` in `submission.yaml`.
-3. From the competition repository, check the entry and run the dev set (a `google-cloud` model needs a local proxy, see `docs/models.md`):
-   ```bash
-   uv run python -m kit check ../your-repo
-   uv run python eval/run.py ../your-repo     # writes artifacts/
-   ```
-4. Commit everything, `artifacts/` included, push, and submit the commit on the competition site.
+## Model
 
-`artifacts/` already holds a dev-set run of Pi on Claude Opus 5.5 over all 29 dev tasks, so the template can be submitted unchanged. Once you change anything, `name` included, step 3 replaces it with your harness's run.
+`submission.yaml` declares `google-cloud/gemini-4-neon` for Stage 2.
 
-## Files
+## Changes over the template
 
-| File | Purpose |
-|---|---|
-| `submission.yaml` | The model, and the install and start commands |
-| `serve.py` | The WebSocket endpoint: hands each task to `harness.solve` |
-| `harness.py` | Runs Pi on each task. Edit `NOTE` (prompt), `THINKING`, or `UNKNOWN_MODEL` (limits for a model Pi doesn't know) |
-| `task-tools.ts` | Points Pi's `read`, `write`, `edit` and `bash` tools at the task container |
-| `taskbridge.py` | The competition protocol |
-| `package.json`, `package-lock.json` | Pi 1.1.0 and every package it uses, pinned. To upgrade, edit `package.json`, run `npm install --package-lock-only`, commit both |
-| `artifacts/` | The dev-set artifacts the portal grades, one folder per dev task |
-| `AGENTS.md` | The full rules, for a coding agent working on your entry |
+1. **Deliverable gate** (`gate.py`, run inside the task container after the first pass):
+   finds the deliverables named in the task instruction and checks that each exists, is non-empty
+   and opens in its format (zip/docx/xlsx CRC test, JSON parse, Python compile, IFC STEP header, PDF header/EOF).
+2. **Repair rounds**: if the gate finds a problem, or the first pass ended without a final summary
+   (e.g. stopped mid tool call), Pi is resumed in the same session (context kept) with a review/repair
+   prompt, up to 2 rounds; the gate runs again after each round.
+3. **Reserved review time**: the first pass is stopped `REVIEW_RESERVE_SEC` (2700 s, at most 25% of the
+   budget) before the deadline so the gate and repair rounds have time.
+4. **MCP access**: task MCP servers are configured with `exposure: direct`, so their tools are declared
+   to the model (`mcp__<server>__<tool>`). The prompt tells the model to use these authenticated MCP
+   tools for project apps (OpenProject, Nextcloud, wiki, mail) instead of unauthenticated curl.
+5. **Working rules in the prompt**: write a first complete deliverable early; keep a checkpoint file
+   `/tmp/ple_checkpoint.md`; list hard constraints and check them with a script, fixing units; do not
+   end while a deliverable is missing or a check fails.
+
+## artifacts/
+
+`artifacts/` is the official template's bundled dev-set run of the unmodified Pi template on
+`google-cloud/claude-opus-5-5` (manifest created 2026-10-20, mean reward 0.4912 over 29 dev tasks as
+recorded in `artifacts/manifest.json`). It was **not** produced by this modified harness: no dev-set run
+of this harness has been made. The kit reports this as a warning ("the harness changed after these
+artifacts were made").
+
+## Checks
+
+From the competition kit (`google-research/ple`):
+
+```bash
+uv run python -m kit check ../ple-gated-pi
+uv run python -m kit artifacts ../ple-gated-pi
+```
